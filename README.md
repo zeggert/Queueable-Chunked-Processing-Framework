@@ -693,14 +693,9 @@ System.enqueueJob(processor);
 
 ## Dependencies
 
-This framework assumes the existence of a `Logger` class for logging. The Logger class should implement:
-- `Logger.debug(String message)` - Debug logging
-- `Logger.error(String message)` - Error logging
-- `Logger.setAsyncContext(System.FinalizerContext fc)` - Set async context
-- `Logger.setExceptionDetails(Exception ex)` - Log exception details
-- `Logger.saveLog()` - Persist logs
+None. The framework is self-contained and can be deployed to any org as-is.
 
-If you don't have a Logger class, you can replace Logger calls with `System.debug()` statements.
+Logging uses `System.debug()` only, so no third-party logging package (such as Nebula Logger) is required. If your org has its own logging framework, you can replace the `System.debug()` calls in `ChunkedQueueableProcessor` and `QueuableFinalizer` with calls to it. For persistent error logging, `QueuableFinalizer.handleError(Exception)` is `protected virtual` and is the main place to hook it in.
 
 ## License
 

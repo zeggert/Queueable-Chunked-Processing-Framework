@@ -15,8 +15,18 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
     protected Integer attemptCount = 1;
     protected Integer delayMinutes = 0;
     protected Boolean failFast = false;
-    private final RetryFinalizer finalizer = new RetryFinalizer(this);
-    
+    @TestVisible private final RetryFinalizer finalizer = new RetryFinalizer(this);
+    private Boolean hasStarted = false;
+    // Tracks SObject IDs already handled in previous chunks of this same re-enqueued instance,
+    // so that getRecordsToProcess() results are filtered on restart continuations.
+    // Not final: inline initializers don't run after Apex deserializes a re-enqueued queueable.
+    private Set<Id> sObjectProcessedIds;
+
+    private Set<Id> getProcessedIds() {
+        if (sObjectProcessedIds == null) sObjectProcessedIds = new Set<Id>();
+        return sObjectProcessedIds;
+    }
+
     // Static tracking for test assertions
     public static List<Object> lastFailedRecords = new List<Object>();
     
@@ -40,8 +50,30 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
      */
     protected abstract List<Object> getRecordsToProcess();
 
+    protected virtual void onStart() {
+        // Optional hook for subclasses to run one-time initialization before the first chunk
+    }
+
     protected virtual void postProcessing(List<Object> processedRecords) {
         // Optional hook for subclasses to implement post-processing logic
+    }
+
+    /**
+     * Override this method to handle records that failed validation (e.g. persist their failure state)
+     * @param invalidRecords Records that failed validateRecord
+     */
+    protected virtual void postValidationFailures(List<Object> invalidRecords) {
+        // Optional hook for subclasses to persist validation failure state
+    }
+
+    /**
+     * Override this method to handle records whose processRecord returned false (i.e. records queued for retry).
+     * Runs once per chunk, before the finalizer decides whether to re-enqueue, so subclasses can persist
+     * failure state (status, error details) on records that are still going to be retried.
+     * @param failedRecords Records for which processRecord returned false
+     */
+    protected virtual void postProcessingFailures(List<Object> failedRecords) {
+        // Optional hook for subclasses to persist processing failure state on retried records
     }
     
     /**
@@ -57,9 +89,9 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
 
     /**
      * Override this method to handle records that have exhausted all retry attempts
-     * @param failedRecords Records that failed after all retries
+     * @param failedRecords Map of failed records to their last exception
      */
-    protected virtual void onMaxRetriesReached(List<Object> failedRecords) {
+    protected virtual void onMaxRetriesReached(Map<Object, Exception> failedRecords) {
         // Optional hook for subclasses to implement custom logic when max retries are exhausted
     }
 
@@ -106,11 +138,20 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
     // Implements the batch processing logic using the template method pattern
     public void execute(System.QueueableContext qc) {
         System.attachFinalizer(finalizer);
-        
+        executeChunk();
+    }
+
+    @TestVisible
+    private void executeChunk() {
         // Reset static tracking for test visibility
         lastFailedRecords.clear();
-        
-        Logger.debug('Starting ' + this.toString() + ' attempt ' + this.attemptCount + 
+
+        if (!hasStarted) {
+            onStart();
+            hasStarted = true;
+        }
+
+        System.debug(LoggingLevel.DEBUG, 'Starting ' + this.toString() + ' attempt ' + this.attemptCount +
                     ' of ' + this.maxRetries + ' with chunk size ' + this.chunkSize);
         
         List<Object> records = getRecordsToProcess();
@@ -118,16 +159,40 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
             this.finalizer.shouldRestart = false;
             return;
         }
+
+        // On restart continuations, skip records already processed in a prior chunk.
+        // Works for any SObject-based subclass without requiring subclass changes.
+        if (!getProcessedIds().isEmpty()) {
+            List<Object> remaining = new List<Object>();
+            for (Object rec : records) {
+                Id recId = rec instanceof SObject ? ((SObject) rec).Id : null;
+                if (recId == null || !getProcessedIds().contains(recId)) {
+                    remaining.add(rec);
+                }
+            }
+            records = remaining;
+            if (records.isEmpty()) {
+                this.finalizer.shouldRestart = false;
+                return;
+            }
+        }
         
         // Assume we will restart until we prove there's nothing left
         this.finalizer.shouldRestart = true;
         
         Integer processedCount = 0;
-        List<Object> processRecords = new List<Object>();
+        List<Object> processedRecords = new List<Object>();
+        List<Object> invalidRecords = new List<Object>();
+        List<Object> failedRecords = new List<Object>();
         while (!records.isEmpty() && processedCount < this.chunkSize) {
+            // System.debug('Processing record ' + (processedCount + 1) + ' of ' + records.size() + ' in current batch');
             Object record = records.remove(0);
             this.finalizer.currentRecord = record;
             processedCount++;
+            if (record instanceof SObject) {
+                Id recId = ((SObject) record).Id;
+                if (recId != null) getProcessedIds().add(recId);
+            }
             
             try {
                 //validate record
@@ -136,6 +201,7 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
                     // Validation failures are permanent - log but don't retry      
                     // set currentRecord to null to avoid retrying
                     this.finalizer.currentRecord = null;
+                    invalidRecords.add(record);
                     String errorMsg = 'Validation Exception: ' + validationMessage;
                     this.finalizer.handleError(new ChunkedQueueableProcessorException(errorMsg));
                     continue;
@@ -144,21 +210,44 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
                 // Process record
                 if (!processRecord(record)) {
                     String errorMsg = 'Failed to process record: ' + record;
+                    failedRecords.add(record);
                     this.finalizer.handleError(new ChunkedQueueableProcessorException(errorMsg));
                 } else {
-                    processRecords.add(record);
+                    processedRecords.add(record);
                 }
             } catch (Exception ex) {
                 this.handleError(ex);
             }
         }
         this.finalizer.currentRecord = null;
-
-        if(!processRecords.isEmpty()) {
+        
+        if(!invalidRecords.isEmpty()) {
             try {
-                postProcessing(processRecords);
+                postValidationFailures(invalidRecords);
             } catch (Exception ex) {
                 this.handleError(ex);
+            }
+        }
+
+        if(!failedRecords.isEmpty()) {
+            try {
+                // Records here are already registered with the finalizer for retry; this hook only
+                // gives subclasses a chance to persist their failure state before that happens.
+                postProcessingFailures(failedRecords);
+            } catch (Exception ex) {
+                this.handleError(ex);
+            }
+        }
+
+        if(!processedRecords.isEmpty()) {
+            try {
+                postProcessing(processedRecords);
+            } catch (Exception ex) {
+                for (Object rec : processedRecords) {
+                    this.finalizer.currentRecord = rec;
+                    this.handleError(ex);
+                }
+                this.finalizer.currentRecord = null;
             }
         }
         
@@ -174,7 +263,9 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
     }
 
     public class RetryFinalizer extends QueuableFinalizer {
-        private final List<Object> failedRecords = new List<Object>();
+        // Records can be mutated by postProcessingFailures after registration. Do not use
+        // mutable SObjects (or request wrappers) as map keys until the attempt is complete.
+        @TestVisible private List<RecordFailure> recordFailures = new List<RecordFailure>();
         public Object currentRecord;
         
         public RetryFinalizer(ChunkedQueueableProcessor queueableInstance) {
@@ -182,48 +273,98 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
         }
         
         public override void execute(System.FinalizerContext fc) {
-            Logger.debug('Failed records in finalizer: ' + this.failedRecords);
-            
+            // The base logs unhandled exceptions after scheduling. Register the current
+            // record first so it is included in either the continuation or final retry.
+            if (fc?.getResult() == System.ParentJobResult.UNHANDLED_EXCEPTION) {
+                registerFailure(fc.getException());
+                this.currentRecord = null;
+            }
+            ChunkedQueueableProcessor retryBatch = prepareNextBatch();
+            if (retryBatch != null && !this.shouldRestart) {
+                if (retryBatch.delayMinutes > 0) {
+                    System.enqueueJob(retryBatch, retryBatch.delayMinutes);
+                } else {
+                    System.enqueueJob(retryBatch);
+                }
+            }
+            super.execute(fc);
+        }
+
+        @TestVisible
+        private ChunkedQueueableProcessor prepareNextBatch() {
+            ChunkedQueueableProcessor previousBatch = (ChunkedQueueableProcessor)this.queueableApexInstance;
+            if (this.shouldRestart) {
+                // The attached finalizer and the finalizer inside its queueable snapshot
+                // are separate serialized instances. Copy explicitly before the base
+                // finalizer enqueues that snapshot, rather than losing earlier failures.
+                previousBatch.finalizer.recordFailures = this.recordFailures.clone();
+                return previousBatch;
+            }
+
+            Map<Object, Exception> failedRecordExceptions = new Map<Object, Exception>();
+            for (RecordFailure failure : this.recordFailures) {
+                failedRecordExceptions.put(failure.record, failure.error);
+            }
+            System.debug(LoggingLevel.DEBUG, 'Failed records in finalizer: ' + failedRecordExceptions.keySet());
+            for (Exception ex : failedRecordExceptions.values()) {
+                System.debug(LoggingLevel.ERROR, 'Exception during processing: ' + ex.getTypeName() + ': ' + ex.getMessage() + ' | Stack trace: ' + ex.getStackTraceString());
+            }
+            ChunkedQueueableProcessor retryBatch;
             // Retry logic for failed records
-            if (!this.failedRecords.isEmpty() && !this.shouldRestart) {
-                ChunkedQueueableProcessor previousBatch = (ChunkedQueueableProcessor)this.queueableApexInstance;
-                
+            if (!failedRecordExceptions.isEmpty()) {
                 if (previousBatch.attemptCount < previousBatch.maxRetries) {
                     Integer nextAttempt = previousBatch.attemptCount + 1;
                     
                     // Create a new instance for retry
-                    ChunkedQueueableProcessor retryBatch = previousBatch.createNew(
-                        new List<Object>(this.failedRecords),
+                    retryBatch = previousBatch.createNew(
+                        new List<Object>(failedRecordExceptions.keySet()),
                         nextAttempt,
                         previousBatch.maxRetries,
                         previousBatch.chunkSize
                     );
+
+                    // createNew() only carries the attempt, the retry ceiling and the chunk size, so
+                    // everything else on the batch resets to its field default on the way through -
+                    // and the retry that this new instance goes on to schedule reads its OWN config,
+                    // not the one the caller set. Left alone, a configured delay therefore survives
+                    // exactly one retry: attempt 2 waits, attempts 3..n fire back to back seconds
+                    // apart, collapsing a 5-attempt 1-minute budget from five minutes to about ninety
+                    // seconds. Carrying the settings forward here fixes it for every subclass at
+                    // once rather than asking each createNew() to remember.
+                    retryBatch.setDelayMinutes(previousBatch.delayMinutes);
+                    retryBatch.setFailFast(previousBatch.failFast);
                     
-                    if (previousBatch.delayMinutes > 0) {
-                        System.enqueueJob(retryBatch, previousBatch.delayMinutes);
-                        Logger.debug('Retrying failed records (attempt ' + nextAttempt + ' of ' + previousBatch.maxRetries + ') with ' + previousBatch.delayMinutes + ' minute delay');
-                    } else {
-                        System.enqueueJob(retryBatch);
-                        Logger.debug('Retrying failed records (attempt ' + nextAttempt + ' of ' + previousBatch.maxRetries + ')');
-                    }
+                    System.debug(LoggingLevel.INFO, 'Retrying failed records (attempt ' + nextAttempt + ' of ' + previousBatch.maxRetries + ') with ' + previousBatch.delayMinutes + ' minute delay');
                 } else {
-                    Logger.debug('Max retries reached (' + previousBatch.maxRetries + '). No further retry. Failed records: ' + this.failedRecords);
-                    previousBatch.onMaxRetriesReached(new List<Object>(this.failedRecords));
+                    System.debug(LoggingLevel.WARN, 'Max retries reached (' + previousBatch.maxRetries + '). No further retry. Failed records: ' + failedRecordExceptions.keySet());
+                    previousBatch.onMaxRetriesReached(failedRecordExceptions);
                 }
                 
-                this.failedRecords.clear();
+                this.recordFailures.clear();
             }
-            
-            // Call parent finalizer
-            super.execute(fc);
+            return retryBatch;
         }
         
         protected override void handleError(Exception ex) {
+            registerFailure(ex);
+            super.handleError(ex);
+        }
+
+        private void registerFailure(Exception ex) {
             if (this.currentRecord != null) {
-                this.failedRecords.add(this.currentRecord);
+                this.recordFailures.add(new RecordFailure(this.currentRecord, ex));
                 ChunkedQueueableProcessor.lastFailedRecords.add(this.currentRecord);
             }
-            super.handleError(ex);
+        }
+    }
+
+    private class RecordFailure {
+        private Object record;
+        private Exception error;
+
+        private RecordFailure(Object record, Exception error) {
+            this.record = record;
+            this.error = error;
         }
     }
     
