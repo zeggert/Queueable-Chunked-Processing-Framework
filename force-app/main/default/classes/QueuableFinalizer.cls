@@ -8,9 +8,8 @@ public virtual class QueuableFinalizer implements System.Finalizer {
   }
 
   public virtual void execute(System.FinalizerContext fc) {
-    Logger.setAsyncContext(fc);
-    Logger.debug('Finalizer result: ' + fc.getResult());
-    Logger.debug('Should restart? ' + this.shouldRestart);
+    System.debug(LoggingLevel.DEBUG, 'Finalizer result: ' + fc?.getResult());
+    System.debug(LoggingLevel.DEBUG, 'Should restart? ' + this.shouldRestart);
 
     switch on fc?.getResult() {
       when UNHANDLED_EXCEPTION {
@@ -19,19 +18,12 @@ public virtual class QueuableFinalizer implements System.Finalizer {
     }
 
     if (this.shouldRestart) {
-      Logger.debug('Starting up again');
+      System.debug(LoggingLevel.DEBUG, 'Starting up again');
       System.enqueueJob(this.queueableApexInstance);
-    }
-
-    if(!test.isRunningTest()) {
-      String className = String.valueOf(queueableApexInstance).substringBefore(':');
-      Logger.setScenario(className + ' - QueuableFinalizer.execute');
-      Logger.saveLog();
     }
   }
 
   protected virtual void handleError(Exception ex) {
-    System.debug(LoggingLevel.ERROR, 'An error occurred during last queueable run: ' + ex.getMessage());
-    Logger.error('An error occurred during last queueable run').setExceptionDetails(ex);
+    System.debug(LoggingLevel.ERROR, 'An error occurred during last queueable run: ' + ex.getTypeName() + ': ' + ex.getMessage() + ' | Stack trace: ' + ex.getStackTraceString());
   }
 }

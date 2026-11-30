@@ -151,7 +151,7 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
             hasStarted = true;
         }
 
-        Logger.debug('Starting ' + this.toString() + ' attempt ' + this.attemptCount +
+        System.debug(LoggingLevel.DEBUG, 'Starting ' + this.toString() + ' attempt ' + this.attemptCount +
                     ' of ' + this.maxRetries + ' with chunk size ' + this.chunkSize);
         
         List<Object> records = getRecordsToProcess();
@@ -185,7 +185,7 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
         List<Object> invalidRecords = new List<Object>();
         List<Object> failedRecords = new List<Object>();
         while (!records.isEmpty() && processedCount < this.chunkSize) {
-            // Logger.debug('Processing record ' + (processedCount + 1) + ' of ' + records.size() + ' in current batch');
+            // System.debug('Processing record ' + (processedCount + 1) + ' of ' + records.size() + ' in current batch');
             Object record = records.remove(0);
             this.finalizer.currentRecord = record;
             processedCount++;
@@ -253,7 +253,6 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
         
         // Update restart flag based on whether there are more records to process
         this.finalizer.shouldRestart = !records.isEmpty();
-        Logger.saveLog();
     }
 
     private virtual void handleError(Exception ex) {
@@ -306,9 +305,9 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
             for (RecordFailure failure : this.recordFailures) {
                 failedRecordExceptions.put(failure.record, failure.error);
             }
-            Logger.debug('Failed records in finalizer: ' + failedRecordExceptions.keySet());
+            System.debug(LoggingLevel.DEBUG, 'Failed records in finalizer: ' + failedRecordExceptions.keySet());
             for (Exception ex : failedRecordExceptions.values()) {
-                Logger.error('Exception during processing: ' + ex.getMessage()).setExceptionDetails(ex);
+                System.debug(LoggingLevel.ERROR, 'Exception during processing: ' + ex.getTypeName() + ': ' + ex.getMessage() + ' | Stack trace: ' + ex.getStackTraceString());
             }
             ChunkedQueueableProcessor retryBatch;
             // Retry logic for failed records
@@ -330,16 +329,14 @@ public abstract class ChunkedQueueableProcessor implements System.Queueable, Dat
                     // not the one the caller set. Left alone, a configured delay therefore survives
                     // exactly one retry: attempt 2 waits, attempts 3..n fire back to back seconds
                     // apart, collapsing a 5-attempt 1-minute budget from five minutes to about ninety
-                    // seconds. That is not a tuning detail where a retry exists to outwait work
-                    // happening in another transaction - see LiquidInventorySyncContactsQue, which
-                    // waits on a lead conversion. Carrying the settings forward here fixes it for
-                    // every subclass at once rather than asking each createNew() to remember.
+                    // seconds. Carrying the settings forward here fixes it for every subclass at
+                    // once rather than asking each createNew() to remember.
                     retryBatch.setDelayMinutes(previousBatch.delayMinutes);
                     retryBatch.setFailFast(previousBatch.failFast);
                     
-                    Logger.debug('Retrying failed records (attempt ' + nextAttempt + ' of ' + previousBatch.maxRetries + ') with ' + previousBatch.delayMinutes + ' minute delay');
+                    System.debug(LoggingLevel.INFO, 'Retrying failed records (attempt ' + nextAttempt + ' of ' + previousBatch.maxRetries + ') with ' + previousBatch.delayMinutes + ' minute delay');
                 } else {
-                    Logger.debug('Max retries reached (' + previousBatch.maxRetries + '). No further retry. Failed records: ' + failedRecordExceptions.keySet());
+                    System.debug(LoggingLevel.WARN, 'Max retries reached (' + previousBatch.maxRetries + '). No further retry. Failed records: ' + failedRecordExceptions.keySet());
                     previousBatch.onMaxRetriesReached(failedRecordExceptions);
                 }
                 

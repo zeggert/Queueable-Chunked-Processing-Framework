@@ -693,16 +693,11 @@ private class ChunkedQueueableProcessorTest {
     /**
      * The retry batch must inherit the delay and fail-fast settings the caller configured.
      *
-     * createNew() carries only the attempt, the retry ceiling and the chunk size - every real
-     * implementation in this codebase does exactly that - so anything else resets to its field
-     * default on the way through. Because the *next* retry is scheduled from the new instance's own
-     * config, a dropped delay means a configured wait survives exactly one retry and every attempt
-     * after that fires back to back.
-     *
-     * That was observed live: a Liquid Inventory contacts payload configured for 5 attempts one
-     * minute apart burned all five in about ninety seconds and was abandoned four seconds before the
-     * lead conversion it was waiting on completed. The finalizer now copies both settings onto the
-     * retry batch.
+     * createNew() typically carries only the attempt, the retry ceiling and the chunk size, so
+     * anything else resets to its field default on the way through. Because the *next* retry is
+     * scheduled from the new instance's own config, a dropped delay means a configured wait survives
+     * exactly one retry and every attempt after that fires back to back. The finalizer now copies
+     * both settings onto the retry batch.
      */
     @isTest
     static void testRetryBatchInheritsDelayAndFailFast() {
