@@ -19,13 +19,19 @@ public virtual class QueuableFinalizer implements System.Finalizer {
     }
 
     if (this.shouldRestart) {
-      System.debug('Starting up again');
+      Logger.debug('Starting up again');
       System.enqueueJob(this.queueableApexInstance);
     }
-    Logger.saveLog();
+
+    if(!test.isRunningTest()) {
+      String className = String.valueOf(queueableApexInstance).substringBefore(':');
+      Logger.setScenario(className + ' - QueuableFinalizer.execute');
+      Logger.saveLog();
+    }
   }
 
   protected virtual void handleError(Exception ex) {
+    System.debug(LoggingLevel.ERROR, 'An error occurred during last queueable run: ' + ex.getMessage());
     Logger.error('An error occurred during last queueable run').setExceptionDetails(ex);
   }
 }
